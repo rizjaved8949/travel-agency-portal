@@ -21,10 +21,7 @@ WA_VERIFY_TOKEN = _e("WA_VERIFY_TOKEN")
 WA_APP_SECRET = _e("WA_APP_SECRET")
 GRAPH_VERSION = _e("GRAPH_VERSION", "v21.0")
 
-DATABASE_URL = _e(
-    "WHATSAPP_DATABASE_URL",
-    _e("DATABASE_URL", "sqlite:///./portal_dev.db"),
-)
+DATABASE_URL = _e("WHATSAPP_DATABASE_URL") or _e("DATABASE_URL", "sqlite:///./portal_dev.db")
 
 SHEET_ID = _e("SHEET_ID")
 DRIVE_ROOT_FOLDER_ID = _e("DRIVE_ROOT_FOLDER_ID")

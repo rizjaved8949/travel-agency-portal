@@ -1,15 +1,12 @@
 services:
   - type: web
     name: overseas-portal-api
-    runtime: python
+    runtime: docker
     plan: starter
-    rootDir: .
-    buildCommand: python -m pip install -r requirements.txt && python -m alembic upgrade head
-    startCommand: python -m uvicorn main:app --host 0.0.0.0 --port $PORT --workers 1
+    dockerfilePath: ./Dockerfile
+    preDeployCommand: python -m alembic upgrade head
     healthCheckPath: /health
     envVars:
-      - key: PYTHON_VERSION
-        value: 3.12.3
       - key: DATABASE_URL
         sync: false
       - key: SUPABASE_URL

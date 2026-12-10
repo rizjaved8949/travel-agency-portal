@@ -21,6 +21,9 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    if settings.ENVIRONMENT == "production" and settings.DATABASE_URL.startswith("sqlite"):
+        raise RuntimeError("DATABASE_URL must point to a persistent PostgreSQL database in production")
+
     # Ensure schema exists in local dev / fresh DB and seed default templates/demo records
     Base.metadata.create_all(bind=engine)
     db = SessionLocal()

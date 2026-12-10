@@ -1,0 +1,14 @@
+.git
+.env
+.env.*
+!.env.example
+.venv
+__pycache__
+*.py[cod]
+*.db
+.pytest_cache
+tests
+uploads
+client_secret*.json
+service_account*.json
+README.md

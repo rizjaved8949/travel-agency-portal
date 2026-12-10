@@ -42,7 +42,7 @@ def extract_drive_file_id(file_url_or_id: str | None) -> str | None:
 
 
 def infer_doc_type(file_name: str) -> str:
-    lower = file_name.lower()
+    lower = (file_name or "").lower()
     if "cv" in lower or "resume" in lower:
         return "cv"
     if "cnic" in lower or "id_card" in lower or "nic" in lower:

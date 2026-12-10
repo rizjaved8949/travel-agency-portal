@@ -77,7 +77,7 @@ def _read_mapped_rows(
     rows: list[dict[str, Any]] = []
     for row_number, raw_row in enumerate(values[1:], start=2):
         source_row = {
-            header: str(raw_row[index]).strip() if index < len(raw_row) else ""
+            header: str(raw_row[index]).strip() if index < len(raw_row) and raw_row[index] is not None else ""
             for index, header in enumerate(headers)
             if header
         }

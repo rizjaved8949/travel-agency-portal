@@ -3,10 +3,7 @@ import json
 import logging
 import re
 from datetime import date, datetime, timezone
-from zipfile import BadZipFile
 
-from docx.opc.exceptions import PackageNotFoundError
-from pypdf.errors import PdfReadError
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -258,8 +255,8 @@ def _parse_integer(value: object) -> int | None:
         return None
 
 
-def _parse_active(value: str) -> bool | None:
-    normalized = value.strip().lower()
+def _parse_active(value: str | None) -> bool | None:
+    normalized = (value or "").strip().lower()
     if normalized in {"true", "yes", "1", "active", "open"}:
         return True
     if normalized in {"false", "no", "0", "inactive", "closed", "filled"}:
@@ -267,7 +264,10 @@ def _parse_active(value: str) -> bool | None:
     return None
 
 
-def _parse_sheet_date(value: str) -> date | None:
+def _parse_sheet_date(value: str | None) -> date | None:
+    raw = (value or "")[:10].strip()
+    if not raw:
+        return None
     for date_format in (
         "%Y-%m-%d",
         "%d/%m/%Y",
@@ -280,17 +280,17 @@ def _parse_sheet_date(value: str) -> date | None:
         "%B %d, %Y",
     ):
         try:
-            return datetime.strptime(value[:10].strip(), date_format).date()
+            return datetime.strptime(raw, date_format).date()
         except ValueError:
             continue
     try:
-        return date.fromisoformat(value[:10].strip())
+        return date.fromisoformat(raw)
     except ValueError:
         return None
 
 
-def _map_candidate_status(value: str) -> str | None:
-    normalized = re.sub(r"[^a-z]+", "_", value.strip().lower()).strip("_")
+def _map_candidate_status(value: str | None) -> str | None:
+    normalized = re.sub(r"[^a-z]+", "_", (value or "").strip().lower()).strip("_")
     if not normalized:
         return None
     return {
@@ -458,26 +458,19 @@ def _extract_fields_from_cv(
             _clean(cv_file.get("name")) or "candidate-cv",
             _clean(cv_file.get("mimeType")),
         )
-    except (
-        BadZipFile,
-        OSError,
-        PackageNotFoundError,
-        PdfReadError,
-        RuntimeError,
-        ValueError,
-    ) as exc:
+        if not text:
+            issues.append(
+                f"Candidates row {row_number or '?'}: CV is linked but has no extractable "
+                "text; scanned/image-only files need manual review."
+            )
+            return {}
+        fields = extract_candidate_fields(text)
+    except Exception as exc:
         issues.append(
             f"Candidates row {row_number or '?'}: CV text extraction failed "
             f"({type(exc).__name__}); the Drive link remains attached."
         )
         return {}
-    if not text:
-        issues.append(
-            f"Candidates row {row_number or '?'}: CV is linked but has no extractable "
-            "text; scanned/image-only files need manual review."
-        )
-        return {}
-    fields = extract_candidate_fields(text)
     if not fields:
         issues.append(
             f"Candidates row {row_number or '?'}: CV text was read, but no supported "

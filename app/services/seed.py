@@ -130,7 +130,7 @@ def ensure_seed_data(db: Session) -> None:
             db.add(EmailTemplate(**tmpl))
     db.commit()
 
-    if settings.ENVIRONMENT == "production" or db.query(User).count() > 0 or db.query(Job).count() > 0:
+    if settings.is_production or db.query(User).count() > 0 or db.query(Job).count() > 0:
         return
 
     job_swe = Job(

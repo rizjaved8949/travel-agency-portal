@@ -36,7 +36,7 @@ async def upload_document(
     storage_path = f"{candidate.ref_number}/{uuid4().hex}_{safe_name}"
 
     supabase = get_supabase_client()
-    if settings.ENVIRONMENT == "production" and not supabase:
+    if settings.is_production and not supabase:
         raise HTTPException(status_code=503, detail="Document storage is not configured")
     if supabase:
         try:
@@ -46,7 +46,7 @@ async def upload_document(
                 {"content-type": file.content_type or "application/octet-stream"},
             )
         except Exception as exc:
-            if settings.ENVIRONMENT == "production":
+            if settings.is_production:
                 raise HTTPException(status_code=502, detail="Document upload failed") from exc
             LOCAL_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
             dest = LOCAL_UPLOAD_DIR / storage_path.replace("/", "_")

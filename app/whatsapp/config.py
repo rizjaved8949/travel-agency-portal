@@ -25,7 +25,7 @@ GRAPH_VERSION = _e("GRAPH_VERSION", "v21.0")
 def _database_url():
     portal_url = _e("DATABASE_URL", "sqlite:///./portal_dev.db")
     whatsapp_url = _e("WHATSAPP_DATABASE_URL")
-    if _e("ENVIRONMENT").lower() == "production" and whatsapp_url.startswith("sqlite"):
+    if (_e("ENVIRONMENT").lower() == "production" or _e("RENDER") == "true") and whatsapp_url.startswith("sqlite"):
         logging.getLogger(__name__).warning(
             "Ignoring SQLite WHATSAPP_DATABASE_URL in production; using DATABASE_URL"
         )

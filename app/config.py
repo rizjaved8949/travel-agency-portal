@@ -1,3 +1,5 @@
+import os
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -45,6 +47,10 @@ class Settings(BaseSettings):
     SYNC_INTERVAL_MINUTES: int = 5
     ENABLE_PERIODIC_SYNC: bool = False
     ENVIRONMENT: str = "development"
+
+    @property
+    def is_production(self) -> bool:
+        return self.ENVIRONMENT.lower() == "production" or os.getenv("RENDER") == "true"
 
     @property
     def is_supabase_auth_configured(self) -> bool:

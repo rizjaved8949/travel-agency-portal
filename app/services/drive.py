@@ -9,6 +9,7 @@ from app.services.gauth import get_drive_service
 
 logger = logging.getLogger(__name__)
 MAX_CV_DOWNLOAD_BYTES = 15 * 1024 * 1024
+FOLDER_MIME = "application/vnd.google-apps.folder"
 
 
 def extract_folder_id(folder_url_or_id: str | None) -> str | None:
@@ -57,6 +58,7 @@ def list_folder_files(
     folder_url_or_id: str | None,
     *,
     raise_errors: bool = False,
+    exclude_zips: bool = True,
 ) -> list[dict[str, Any]]:
     """List non-trashed files inside a candidate's Google Drive folder."""
     folder_id = extract_folder_id(folder_url_or_id)
@@ -70,13 +72,56 @@ def list_folder_files(
             .list(
                 q=f"'{folder_id}' in parents and trashed = false",
                 fields="files(id, name, mimeType, webViewLink)",
-                pageSize=100,
+                pageSize=1000,
+                supportsAllDrives=True,
+                includeItemsFromAllDrives=True,
+            )
+            .execute()
+        )
+        items = resp.get("files", [])
+        filtered: list[dict[str, Any]] = []
+        for item in items:
+            mime_type = str(item.get("mimeType") or "")
+            name = str(item.get("name") or "")
+            if mime_type == FOLDER_MIME:
+                continue
+            if exclude_zips and name.lower().endswith(".zip"):
+                continue
+            filtered.append(item)
+        return filtered
+    except Exception as exc:
+        logger.warning("Drive list failed for folder %s: %s", folder_id, exc)
+        if raise_errors:
+            raise
+        return []
+
+
+def list_subfolders(
+    folder_url_or_id: str | None,
+    *,
+    raise_errors: bool = False,
+) -> list[dict[str, Any]]:
+    """List non-trashed subfolders inside a root Google Drive folder."""
+    folder_id = extract_folder_id(folder_url_or_id)
+    service = get_drive_service()
+    if not service or not folder_id:
+        return []
+
+    try:
+        resp = (
+            service.files()
+            .list(
+                q=f"'{folder_id}' in parents and mimeType = '{FOLDER_MIME}' and trashed = false",
+                fields="files(id, name, webViewLink)",
+                pageSize=1000,
+                supportsAllDrives=True,
+                includeItemsFromAllDrives=True,
             )
             .execute()
         )
         return resp.get("files", [])
     except Exception as exc:
-        logger.warning("Drive list failed for folder %s: %s", folder_id, exc)
+        logger.warning("Drive subfolder list failed for folder %s: %s", folder_id, exc)
         if raise_errors:
             raise
         return []
@@ -92,6 +137,7 @@ def get_drive_file_metadata(drive_file_id: str) -> dict[str, Any] | None:
             .get(
                 fileId=drive_file_id,
                 fields="id,name,mimeType,webViewLink,trashed",
+                supportsAllDrives=True,
             )
             .execute()
         )
@@ -120,6 +166,7 @@ def upload_file_to_drive(
                 body={"name": file_name, "parents": [folder_id]},
                 media_body=media,
                 fields="id",
+                supportsAllDrives=True,
             )
             .execute()
         )
@@ -136,7 +183,11 @@ def download_file_from_drive(drive_file_id: str) -> bytes | None:
     try:
         metadata = (
             service.files()
-            .get(fileId=drive_file_id, fields="mimeType")
+            .get(
+                fileId=drive_file_id,
+                fields="mimeType",
+                supportsAllDrives=True,
+            )
             .execute()
         )
         mime_type = metadata.get("mimeType", "")
@@ -150,7 +201,10 @@ def download_file_from_drive(drive_file_id: str) -> bytes | None:
                 return None
             return content
 
-        request = service.files().get_media(fileId=drive_file_id)
+        request = service.files().get_media(
+            fileId=drive_file_id,
+            supportsAllDrives=True,
+        )
         buffer = io.BytesIO()
         downloader = MediaIoBaseDownload(buffer, request)
         done = False

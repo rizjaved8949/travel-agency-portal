@@ -19,16 +19,25 @@ from app.services.drive import (
     get_drive_file_metadata,
     infer_doc_type,
     list_folder_files,
+    list_subfolders,
 )
 from app.services.sheets import read_candidate_rows, read_job_rows
 
 logger = logging.getLogger(__name__)
+
 
 def _get_sheet_id(db: Session) -> str:
     cfg = db.query(PortalSettings).filter(PortalSettings.id == 1).first()
     if cfg and cfg.sheet_id:
         return cfg.sheet_id
     return settings.SHEET_ID
+
+
+def _get_drive_root_folder_id(db: Session) -> str:
+    cfg = db.query(PortalSettings).filter(PortalSettings.id == 1).first()
+    if cfg and cfg.drive_folder_id:
+        return cfg.drive_folder_id
+    return settings.DRIVE_ROOT_FOLDER_ID
 
 
 def sync_sheets_to_db(db: Session) -> SyncLog:
@@ -110,6 +119,7 @@ def sync_sheets_to_db(db: Session) -> SyncLog:
                 ref_number=ref_number,
                 email=_clean(row.get("email")) or _clean(cv_fields.get("email")),
                 phone=_clean(row.get("wa_number")) or _clean(cv_fields.get("wa_number")),
+                cnic=_clean(row.get("cnic")) or _clean(cv_fields.get("cnic")),
                 drive_file_ids=[item["id"] for item in drive_files],
             )
             is_new = candidate is None
@@ -137,6 +147,7 @@ def sync_sheets_to_db(db: Session) -> SyncLog:
                 "email": "email",
                 "wa_number": "wa_number",
                 "target_role": "target_role",
+                "preferred_country": "preferred_country",
                 "zip_url": "zip_url",
             }
             for source_field, target_field in field_map.items():
@@ -154,10 +165,12 @@ def sync_sheets_to_db(db: Session) -> SyncLog:
                     "not be parsed; CV data or an existing value was retained."
                 )
 
-            status = _map_candidate_status(_clean(row.get("status")))
+            raw_status = _clean(row.get("status"))
+            status = _map_candidate_status(raw_status)
             if status:
-                candidate.status = status
-            elif _clean(row.get("status")):
+                if is_new or candidate.status in {"new", "docs_pending"} or status not in {"new", "docs_pending"}:
+                    candidate.status = status
+            elif raw_status:
                 issues.append(
                     f"Candidates row {row_number or '?'}: unrecognized status was "
                     "ignored."
@@ -168,11 +181,11 @@ def sync_sheets_to_db(db: Session) -> SyncLog:
             if folder_url:
                 candidate.drive_folder_url = folder_url
 
-            job_code = _clean(row.get("job_code"))
-            if job_code:
-                job = db.query(Job).filter(Job.job_code == job_code).first()
-                if job:
-                    candidate.applied_job_id = job.id
+            matched_job = _match_job_for_row(db, row)
+            if matched_job:
+                candidate.applied_job_id = matched_job.id
+                if not candidate.preferred_country and matched_job.country:
+                    candidate.preferred_country = matched_job.country
 
             _fill_missing_candidate_fields(candidate, cv_fields)
             if candidate.passport and not candidate.passport_status:
@@ -208,6 +221,27 @@ def sync_sheets_to_db(db: Session) -> SyncLog:
     db.commit()
     db.refresh(log_entry)
     return log_entry
+
+
+def _match_job_for_row(db: Session, row: dict) -> Job | None:
+    job_code = _clean(row.get("job_code"))
+    if job_code:
+        job = db.query(Job).filter(Job.job_code == job_code).first()
+        if job:
+            return job
+    position = _clean(row.get("target_role"))
+    company = _clean(row.get("company"))
+    if position and company:
+        job = (
+            db.query(Job)
+            .filter(Job.position.ilike(position), Job.company.ilike(company))
+            .first()
+        )
+        if job:
+            return job
+    if position:
+        return db.query(Job).filter(Job.position.ilike(position)).first()
+    return None
 
 
 def _clean(value: object) -> str:
@@ -264,6 +298,8 @@ def _map_candidate_status(value: str) -> str | None:
         "received": "new",
         "pending": "new",
         "registered": "new",
+        "complete": "new",
+        "completed": "new",
         "shortlisted": "shortlisted",
         "docs_pending": "docs_pending",
         "documents_pending": "docs_pending",
@@ -310,7 +346,7 @@ def _resolve_drive_files(
         folder_links.add(folder_id)
         folder_url = folder_url or link
         try:
-            listed = list_folder_files(link, raise_errors=True)
+            listed = list_folder_files(link, raise_errors=True, exclude_zips=True)
         except Exception as exc:
             issues.append(
                 f"Candidates row {row_number}: Drive folder could not be listed "
@@ -456,6 +492,7 @@ def _find_candidate(
     ref_number: str,
     email: str,
     phone: str,
+    cnic: str = "",
     drive_file_ids: list[str],
 ) -> Candidate | None:
     candidate = db.query(Candidate).filter(Candidate.ref_number == ref_number).first()
@@ -469,6 +506,11 @@ def _find_candidate(
     if phone_digits:
         for existing in db.query(Candidate).filter(Candidate.wa_number.isnot(None)).all():
             if re.sub(r"\D", "", existing.wa_number or "") == phone_digits:
+                return existing
+    cnic_digits = re.sub(r"\D", "", cnic)
+    if len(cnic_digits) == 13:
+        for existing in db.query(Candidate).filter(Candidate.cnic.isnot(None)).all():
+            if re.sub(r"\D", "", existing.cnic or "") == cnic_digits:
                 return existing
     if drive_file_ids:
         document = (
@@ -488,8 +530,6 @@ def _fill_missing_candidate_fields(candidate: Candidate, fields: dict) -> None:
         "dob",
         "cnic",
         "passport",
-        "gulf_experience",
-        "pakistan_experience",
         "gulf_experience",
         "pakistan_experience",
         "education",
@@ -550,46 +590,121 @@ def _save_drive_documents(
         )
 
 
+def _link_unassigned_root_folders(
+    db: Session,
+    root_folder_id: str,
+    issues: list[str],
+) -> None:
+    """Match {sr_no:04d}_{name}_{cnic} folders in root Drive to candidates missing drive_folder_url."""
+    if not root_folder_id:
+        return
+    try:
+        subfolders = list_subfolders(root_folder_id, raise_errors=True)
+    except Exception as exc:
+        issues.append(
+            f"Root Drive folder could not be listed ({type(exc).__name__}); check sharing permissions."
+        )
+        return
+
+    by_sr: dict[int, str] = {}
+    by_cnic: dict[str, str] = {}
+    for folder in subfolders:
+        fid = folder.get("id")
+        fname = _clean(folder.get("name"))
+        if not fid or not fname:
+            continue
+        url = folder.get("webViewLink") or f"https://drive.google.com/drive/folders/{fid}"
+        m_sr = re.match(r"^0*(\d+)_", fname)
+        if m_sr:
+            by_sr[int(m_sr.group(1))] = url
+        m_cnic = re.search(r"(\d{13})$", fname)
+        if m_cnic:
+            by_cnic[m_cnic.group(1)] = url
+
+    unlinked = (
+        db.query(Candidate)
+        .filter((Candidate.drive_folder_url.is_(None)) | (Candidate.drive_folder_url == ""))
+        .all()
+    )
+    for candidate in unlinked:
+        matched_url: str | None = None
+        m_ref = re.match(r"^WA-(\d+)$", _clean(candidate.ref_number), re.I)
+        if m_ref and int(m_ref.group(1)) in by_sr:
+            matched_url = by_sr[int(m_ref.group(1))]
+        if not matched_url and candidate.cnic:
+            cnic_digits = re.sub(r"\D", "", candidate.cnic)
+            if cnic_digits in by_cnic:
+                matched_url = by_cnic[cnic_digits]
+        if matched_url:
+            candidate.drive_folder_url = matched_url
+
+
 def sync_drive_to_db(db: Session) -> SyncLog:
     """Scan each candidate's Drive folder and register new documents."""
     rows_affected = 0
-    errors: str | None = None
+    issues: list[str] = []
 
     try:
-        if settings.is_google_configured:
-            candidates = (
-                db.query(Candidate)
-                .filter(Candidate.drive_folder_url.isnot(None))
-                .all()
-            )
-            for candidate in candidates:
-                files = list_folder_files(candidate.drive_folder_url)
-                existing_drive_ids = {
-                    d.drive_file_id for d in candidate.documents if d.drive_file_id
-                }
-                for f in files:
-                    file_id = f.get("id")
-                    file_name = f.get("name", "document")
-                    if not file_id or file_id in existing_drive_ids:
-                        continue
-                    doc = Document(
-                        candidate_id=candidate.id,
-                        file_name=file_name,
-                        drive_file_id=file_id,
-                        doc_type=infer_doc_type(file_name),
-                    )
-                    db.add(doc)
-                    rows_affected += 1
-            db.commit()
+        if not settings.is_google_configured:
+            raise RuntimeError("Google OAuth credentials are not configured.")
+
+        root_folder_id = _get_drive_root_folder_id(db)
+        _link_unassigned_root_folders(db, root_folder_id, issues)
+        db.flush()
+
+        candidates = (
+            db.query(Candidate)
+            .filter(Candidate.drive_folder_url.isnot(None), Candidate.drive_folder_url != "")
+            .all()
+        )
+        for candidate in candidates:
+            try:
+                files = list_folder_files(
+                    candidate.drive_folder_url,
+                    raise_errors=True,
+                    exclude_zips=True,
+                )
+            except Exception as exc:
+                issues.append(
+                    f"{candidate.full_name} ({candidate.ref_number}): Drive folder could not be listed "
+                    f"({type(exc).__name__}); check sharing permissions."
+                )
+                continue
+
+            cv_file = _select_cv_file(files, set())
+            cv_file_id = cv_file.get("id") if cv_file else None
+            if cv_file and _is_placeholder_name(candidate.full_name, candidate.ref_number):
+                cv_fields = _extract_fields_from_cv(cv_file, candidate.sheet_row, issues)
+                _fill_missing_candidate_fields(candidate, cv_fields)
+
+            existing_drive_ids = {
+                d.drive_file_id for d in candidate.documents if d.drive_file_id
+            }
+            for f in files:
+                file_id = f.get("id")
+                file_name = f.get("name", "document")
+                if not file_id or file_id in existing_drive_ids:
+                    continue
+                doc = Document(
+                    candidate_id=candidate.id,
+                    file_name=file_name,
+                    drive_file_id=file_id,
+                    doc_type="cv" if file_id == cv_file_id else infer_doc_type(file_name),
+                )
+                db.add(doc)
+                rows_affected += 1
+        db.commit()
     except Exception as exc:
+        db.rollback()
+        rows_affected = 0
         logger.exception("Drive sync failed")
-        errors = str(exc)
+        issues.append(f"Sync failed: {exc}")
 
     log_entry = SyncLog(
         ran_at=datetime.now(timezone.utc),
         direction="drive->db",
         rows_affected=rows_affected,
-        errors=errors,
+        errors="; ".join(issues) or None,
     )
     db.add(log_entry)
     db.commit()

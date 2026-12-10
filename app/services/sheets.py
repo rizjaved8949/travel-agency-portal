@@ -48,6 +48,7 @@ CANDIDATE_HEADER_ALIASES = {
     "status": ("status", "application_status"),
     "company": ("company", "employer", "client"),
     "job_code": ("job_code", "job_id", "applied_job_code"),
+    "preferred_country": ("country", "preferred_country", "destination_country"),
 }
 
 JOB_HEADER_ALIASES = {
@@ -108,7 +109,7 @@ def read_candidate_rows(sheet_id: str | None = None) -> list[dict[str, Any]]:
     result = (
         service.spreadsheets()
         .values()
-        .get(spreadsheetId=target_sheet, range=f"{CANDIDATES_TAB}!A1:R")
+        .get(spreadsheetId=target_sheet, range=f"{CANDIDATES_TAB}!A1:Z")
         .execute()
     )
     return _read_mapped_rows(result.get("values", []), CANDIDATE_HEADER_ALIASES)

@@ -1,4 +1,5 @@
 import os
+import logging
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -21,7 +22,18 @@ WA_VERIFY_TOKEN = _e("WA_VERIFY_TOKEN")
 WA_APP_SECRET = _e("WA_APP_SECRET")
 GRAPH_VERSION = _e("GRAPH_VERSION", "v21.0")
 
-DATABASE_URL = _e("WHATSAPP_DATABASE_URL") or _e("DATABASE_URL", "sqlite:///./portal_dev.db")
+def _database_url():
+    portal_url = _e("DATABASE_URL", "sqlite:///./portal_dev.db")
+    whatsapp_url = _e("WHATSAPP_DATABASE_URL")
+    if _e("ENVIRONMENT").lower() == "production" and whatsapp_url.startswith("sqlite"):
+        logging.getLogger(__name__).warning(
+            "Ignoring SQLite WHATSAPP_DATABASE_URL in production; using DATABASE_URL"
+        )
+        return portal_url
+    return whatsapp_url or portal_url
+
+
+DATABASE_URL = _database_url()
 
 SHEET_ID = _e("SHEET_ID")
 DRIVE_ROOT_FOLDER_ID = _e("DRIVE_ROOT_FOLDER_ID")

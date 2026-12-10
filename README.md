@@ -1,12 +1,12 @@
-# Overseas Hiring Portal — Backend (`portal-backend/`)
+# Overseas Hiring Portal + WhatsApp Automation — Backend
 
-Python FastAPI backend for the GlobalHire Overseas Hiring Portal. Connects the shared Supabase PostgreSQL database, Supabase Auth/Storage, WhatsApp Google Sheets and Drive sources, and SMTP/SendGrid notifications.
+Python FastAPI backend for the GlobalHire Overseas Hiring Portal and recruitment WhatsApp automation. Both features run in one service. They can retain their existing separate databases, while sharing the configured Google Sheet and Drive folder. The portal API remains under `/api/v1`; the Meta WhatsApp webhook remains at `/webhook`.
 
 ## Local Setup
 
 1. Create and activate a Python 3.12+ virtual environment:
    ```bash
-   cd portal-backend
+   cd travel-agency-portal
    python -m venv .venv
    # Windows PowerShell:
    .\.venv\Scripts\Activate.ps1
@@ -22,10 +22,11 @@ Python FastAPI backend for the GlobalHire Overseas Hiring Portal. Connects the s
    cp .env.example .env
    ```
    > **Local Demo Mode:** If `DATABASE_URL` and `SUPABASE_URL` are omitted, the backend runs automatically with a local SQLite database (`portal_dev.db`) and seeds one agency admin account (`admin@globalhire.pk` / `admin123`). Candidate and staff records are managed by the admin and do not have portal login roles.
-4. Run Alembic migrations (when using PostgreSQL or SQLite):
+4. For a PostgreSQL database, run Alembic migrations:
    ```bash
    alembic upgrade head
    ```
+   Local SQLite databases create their schema automatically when the app starts.
 5. Start the API server:
    ```bash
    uvicorn app.main:app --reload --port 8000
@@ -34,11 +35,14 @@ Python FastAPI backend for the GlobalHire Overseas Hiring Portal. Connects the s
 
    Supabase ES256 access tokens are verified using the project's public JWKS endpoint derived from `SUPABASE_URL`. `SUPABASE_JWT_SECRET` is only used for locally generated HS256 tokens; do not put the Supabase ECC key ID or API key there.
 
+To run the WhatsApp flow simulator locally, configure the shared Google credentials and run `python -m app.whatsapp.simulate` from the repository root. It uses the configured Google Sheet and Drive, but intercepts outgoing WhatsApp messages.
+
 ## Environment Variables
 
 | Variable | Required | Description |
 |---|---|---|
-| `DATABASE_URL` | Production | Shared Supabase PostgreSQL connection string |
+| `DATABASE_URL` | Production | Portal database connection string |
+| `WHATSAPP_DATABASE_URL` | WhatsApp | Existing WhatsApp database connection; defaults to `DATABASE_URL` if omitted |
 | `SUPABASE_URL` | Production | Supabase project URL |
 | `SUPABASE_SERVICE_KEY` | Production | Supabase service-role key |
 | `SUPABASE_JWT_SECRET` | Yes | JWT secret used to verify Supabase tokens |
@@ -54,11 +58,23 @@ Python FastAPI backend for the GlobalHire Overseas Hiring Portal. Connects the s
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `FROM_EMAIL` | Email | SMTP credentials |
 | `SENDGRID_API_KEY` | Optional | Overrides SMTP when set |
 | `AGENCY_NAME` | Optional | Agency display name |
+| `WHATSAPP_AGENCY_NAME` | Optional | WhatsApp bot agency name; defaults to `AGENCY_NAME` |
 | `FRONTEND_URL` | Yes | Allowed CORS origin (Vercel URL) |
+| `WA_ACCESS_TOKEN` | WhatsApp | Meta WhatsApp Cloud API access token |
+| `WA_PHONE_NUMBER_ID` | WhatsApp | Meta phone number ID |
+| `WA_VERIFY_TOKEN` | WhatsApp | Webhook verification token |
+| `WA_APP_SECRET` | WhatsApp | Meta app secret used to validate webhook signatures |
+| `STAFF_NOTIFY_NUMBER` | Optional | Staff WhatsApp number for bot alerts |
+| `REMINDERS_ENABLED` | Optional | Enable WhatsApp application reminders |
+| `GOOGLE_SERVICE_ACCOUNT_JSON` | Optional | Service-account JSON (alternative to OAuth credentials) |
 
 ## Deployment (Render)
 
-1. Run `../supabase_migration.sql` in your Supabase SQL Editor. Existing candidate/staff account rows are retained with their role cleared, so they cannot sign in through this portal.
-2. Connect the repository to Render using `render.yaml` (`overseas-portal-api`) as a Blueprint. Keep the service root directory at the repository root. If you already created a Web Service manually, update its dashboard settings to match this file: build with `python -m pip install -r requirements.txt && python -m alembic upgrade head` and start with `python -m uvicorn main:app --host 0.0.0.0 --port $PORT --workers 2`. Dashboard commands override `render.yaml`, so pushing a YAML change alone will not update manually configured commands.
-3. Set all `sync: false` environment variables in the Render dashboard.
-4. Render builds with `python -m pip install -r requirements.txt && python -m alembic upgrade head` and starts the API with `python -m uvicorn main:app --host 0.0.0.0 --port $PORT --workers 2`. The root `main.py` exposes the app for Render's `main:app` target, and invoking Uvicorn as a Python module avoids relying on its executable being on `PATH`. Render monitors `/health`. The WhatsApp sync is one-way into the portal, manual by default, and maps sheet headers rather than fixed column positions. CV links are saved as Drive-backed documents; text-based PDFs, DOCX files, and Google Docs are parsed locally to fill missing candidate fields. Scanned/image-only CVs remain linked but need manual review. Candidate and job edits in the portal are not written back to the WhatsApp sheet.
+1. If using Supabase Auth/Storage, confirm the Supabase project is configured and the `candidate-documents` storage bucket exists. The Render build command runs Alembic to create or upgrade the portal's PostgreSQL schema; this repository does not include the previously referenced standalone SQL migration file.
+2. Deploy this folder (`travel-agency-portal`) as one Render Blueprint using its `render.yaml`. Set `DATABASE_URL` and `WHATSAPP_DATABASE_URL` to the existing portal and WhatsApp database URLs respectively, then fill in the portal and WhatsApp secrets in Render. The portal schema is migrated during build; WhatsApp session tables are created by the app on startup. This keeps the existing data stores and runs both apps in one web service. If the portal already runs as a manually configured Render service, update its start command and environment variables too—dashboard settings override `render.yaml`.
+3. Keep the service at **one worker**: the WhatsApp flow uses in-process message locks and reminder scheduling. The Render configuration already sets one worker.
+4. Configure Meta's webhook callback as `https://<your-service>.onrender.com/webhook`, using `WA_VERIFY_TOKEN`; subscribe to `messages` (and `smb_message_echoes` if using Coexistence). Render monitors `/health`.
+
+5. After verifying both the portal and WhatsApp webhook on the combined service, disable the old WhatsApp web service but keep its database if it is still used by `WHATSAPP_DATABASE_URL`.
+
+Google Sheets remains the candidate/job source for the bot, while the portal's existing sync remains one-way and manual by default. CV links are saved as Drive-backed documents; text-based PDFs, DOCX files, and Google Docs are parsed locally to fill missing candidate fields. Scanned/image-only CVs remain linked but need manual review. Candidate and job edits in the portal are not written back to the WhatsApp sheet.

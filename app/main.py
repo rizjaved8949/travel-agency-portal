@@ -1,3 +1,5 @@
+import asyncio
+import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -8,6 +10,13 @@ from app.config import settings
 from app.db import Base, SessionLocal, engine
 from app.routers import auth, candidates, documents, email, health, jobs, settings as settings_router, sync
 from app.services.seed import ensure_seed_data
+from app.whatsapp import config as whatsapp_config
+from app.whatsapp import db as whatsapp_db
+from app.whatsapp import reminders as whatsapp_reminders
+from app.whatsapp import sheets as whatsapp_sheets
+from app.whatsapp.routes import router as whatsapp_router
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -20,17 +29,38 @@ async def lifespan(_: FastAPI):
     finally:
         db.close()
 
-    if settings.ENVIRONMENT != "test" and settings.ENABLE_PERIODIC_SYNC:
-        start_scheduler()
-    yield
-    if settings.ENVIRONMENT != "test" and settings.ENABLE_PERIODIC_SYNC:
-        stop_scheduler()
+    whatsapp_db.init()
+    whatsapp_reminder_task = None
+    run_background_jobs = settings.ENVIRONMENT != "test"
+    if run_background_jobs:
+        try:
+            await asyncio.to_thread(whatsapp_sheets.ensure_tabs)
+            logger.info("WhatsApp Google Sheet ready")
+        except Exception:
+            logger.exception(
+                "WhatsApp Google Sheets initialization failed; check SHEET_ID and Google credentials"
+            )
+        if whatsapp_config.REMINDERS_ENABLED:
+            whatsapp_reminder_task = asyncio.create_task(
+                whatsapp_reminders.reminder_loop()
+            )
+        if settings.ENABLE_PERIODIC_SYNC:
+            start_scheduler()
+
+    try:
+        yield
+    finally:
+        if whatsapp_reminder_task:
+            whatsapp_reminder_task.cancel()
+        whatsapp_db.engine.dispose()
+        if run_background_jobs and settings.ENABLE_PERIODIC_SYNC:
+            stop_scheduler()
 
 
 app = FastAPI(
     title="Overseas Hiring Portal API (GlobalHire)",
     version="1.0.0",
-    description="FastAPI command centre connecting WhatsApp bot Supabase DB, Google Sheets, Google Drive, and Email automation.",
+    description="Travel agency portal and WhatsApp recruitment automation API.",
     lifespan=lifespan,
 )
 
@@ -59,3 +89,4 @@ app.include_router(documents.router, prefix="/api/v1")
 app.include_router(email.router, prefix="/api/v1")
 app.include_router(sync.router, prefix="/api/v1")
 app.include_router(settings_router.router, prefix="/api/v1")
+app.include_router(whatsapp_router)

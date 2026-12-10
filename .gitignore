@@ -3,3 +3,6 @@
 __pycache__/
 .pytest_cache/
 *.py[cod]
+*.db
+client_secret*.json
+service_account*.json

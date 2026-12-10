@@ -2,6 +2,7 @@ import os
 
 os.environ["ENVIRONMENT"] = "test"
 os.environ["DATABASE_URL"] = "sqlite:///./test_portal.db"
+os.environ["WHATSAPP_DATABASE_URL"] = "sqlite:///./test_portal.db"
 
 from io import BytesIO
 from types import SimpleNamespace
@@ -24,6 +25,81 @@ def get_token(client: TestClient, email: str, password: str) -> str:
     resp = client.post("/api/v1/auth/login", json={"email": email, "password": password})
     assert resp.status_code == 200, resp.text
     return resp.json()["access_token"]
+
+
+def test_whatsapp_webhook_is_available_in_merged_app(monkeypatch):
+    import hashlib
+    import hmac
+    import json
+
+    from app.whatsapp import config as whatsapp_config
+    from app.whatsapp import flow as whatsapp_flow
+
+    secret = "test-webhook-secret"
+    message = {
+        "from": "923001234567",
+        "id": "test-message-id",
+        "type": "text",
+        "text": {"body": "Hello"},
+    }
+    dispatched = []
+
+    async def record_message(received, profile_name):
+        dispatched.append((received, profile_name))
+
+    monkeypatch.setattr(whatsapp_config, "WA_VERIFY_TOKEN", "test-verify-token")
+    monkeypatch.setattr(whatsapp_config, "WA_APP_SECRET", secret)
+    monkeypatch.setattr(whatsapp_flow, "handle_message", record_message)
+
+    try:
+        with TestClient(app) as client:
+            verify = client.get(
+                "/webhook",
+                params={
+                    "hub.mode": "subscribe",
+                    "hub.verify_token": "test-verify-token",
+                    "hub.challenge": "test-challenge",
+                },
+            )
+            assert verify.status_code == 200
+            assert verify.text == "test-challenge"
+
+            payload = json.dumps(
+                {
+                    "entry": [
+                        {
+                            "changes": [
+                                {
+                                    "field": "messages",
+                                    "value": {
+                                        "contacts": [
+                                            {
+                                                "wa_id": message["from"],
+                                                "profile": {"name": "Test User"},
+                                            }
+                                        ],
+                                        "messages": [message],
+                                    },
+                                }
+                            ]
+                        }
+                    ]
+                },
+                separators=(",", ":"),
+            ).encode()
+            signature = "sha256=" + hmac.new(
+                secret.encode(), payload, hashlib.sha256
+            ).hexdigest()
+            response = client.post(
+                "/webhook",
+                content=payload,
+                headers={"X-Hub-Signature-256": signature},
+            )
+            assert response.status_code == 200
+            assert response.json() == {"status": "ok"}
+            assert dispatched == [(message, "Test User")]
+    finally:
+        engine.dispose()
 
 
 def test_agency_portal_workflow():

@@ -5,7 +5,7 @@ services:
     plan: starter
     rootDir: .
     buildCommand: python -m pip install -r requirements.txt && python -m alembic upgrade head
-    startCommand: python -m uvicorn main:app --host 0.0.0.0 --port $PORT --workers 2
+    startCommand: python -m uvicorn main:app --host 0.0.0.0 --port $PORT --workers 1
     healthCheckPath: /health
     envVars:
       - key: PYTHON_VERSION
@@ -16,6 +16,8 @@ services:
         sync: false
       - key: SUPABASE_SERVICE_KEY
         sync: false
+      - key: SUPABASE_STORAGE_BUCKET
+        value: candidate-documents
       - key: SUPABASE_JWT_SECRET
         sync: false
       - key: GOOGLE_OAUTH_CLIENT_ID
@@ -28,13 +30,21 @@ services:
         sync: false
       - key: EMAIL_SHEET_ID
         sync: false
+      - key: EMAIL_APPLICATIONS_SHEET_ID
+        sync: false
       - key: DRIVE_ROOT_FOLDER_ID
+        sync: false
+      - key: EMAIL_DRIVE_ROOT_FOLDER_ID
         sync: false
       - key: SMTP_HOST
         sync: false
+      - key: SMTP_PORT
+        value: "587"
       - key: SMTP_USER
         sync: false
       - key: SMTP_PASSWORD
+        sync: false
+      - key: FROM_EMAIL
         sync: false
       - key: SENDGRID_API_KEY
         sync: false
@@ -42,5 +52,51 @@ services:
         sync: false
       - key: FRONTEND_URL
         sync: false
+      - key: WHATSAPP_NUMBER
+        sync: false
+      - key: ENVIRONMENT
+        value: production
       - key: ENABLE_PERIODIC_SYNC
         value: "false"
+      - key: SYNC_INTERVAL_MINUTES
+        value: "5"
+      - key: WHATSAPP_DATABASE_URL
+        sync: false
+      - key: WHATSAPP_AGENCY_NAME
+        sync: false
+      - key: WA_ACCESS_TOKEN
+        sync: false
+      - key: WA_PHONE_NUMBER_ID
+        sync: false
+      - key: WA_VERIFY_TOKEN
+        sync: false
+      - key: WA_APP_SECRET
+        sync: false
+      - key: GRAPH_VERSION
+        value: v21.0
+      - key: STAFF_NOTIFY_NUMBER
+        sync: false
+      - key: HANDOFF_HOURS
+        value: "12"
+      - key: FINALIZE_DELAY_SECONDS
+        value: "20"
+      - key: REMINDERS_ENABLED
+        value: "true"
+      - key: REMINDER_AFTER_MIN
+        value: "120"
+      - key: SHEET_TAB_CANDIDATES
+        value: Candidates
+      - key: SHEET_TAB_JOBS
+        value: Jobs
+      - key: SHEET_TAB_FAQ
+        value: FAQ
+      - key: GOOGLE_SERVICE_ACCOUNT_JSON
+        sync: false
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: FAQ_MODEL
+        value: claude-sonnet-5-5
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: OPENROUTER_MODEL
+        value: openrouter/free

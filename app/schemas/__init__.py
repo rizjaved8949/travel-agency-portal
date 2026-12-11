@@ -193,6 +193,9 @@ class SyncStatusOut(BaseModel):
     last_sync_at: Optional[datetime] = None
     sheets_connected: bool = False
     drive_connected: bool = False
+    whatsapp_drive_connected: bool = False
+    email_applications_connected: bool = False
+    email_drive_connected: bool = False
     total_candidates: int = 0
     total_documents: int = 0
     recent_logs: list[SyncLogOut] = Field(default_factory=list)

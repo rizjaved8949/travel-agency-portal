@@ -9,6 +9,20 @@ logger = logging.getLogger(__name__)
 
 CANDIDATES_TAB = "Candidates"
 JOBS_TAB = "Jobs"
+EMAIL_APPLICATIONS_TAB = "Applications"
+
+PLACEHOLDER_VALUES = {
+    "not provided",
+    "no attachment",
+    "no attachments",
+    "none",
+    "null",
+    "n/a",
+    "na",
+    "nil",
+    "-",
+    "—",
+}
 
 CANDIDATE_HEADER_ALIASES = {
     "ref_number": ("ref_number", "reference_number", "ref_no", "candidate_id"),
@@ -51,6 +65,32 @@ CANDIDATE_HEADER_ALIASES = {
     "preferred_country": ("country", "preferred_country", "destination_country"),
 }
 
+EMAIL_APPLICATION_HEADER_ALIASES = {
+    "ref_number": ("candidate_id", "ref_number", "reference_number", "ref_no"),
+    "date_received": ("date_received", "received_at", "timestamp", "date"),
+    "full_name": ("candidate_name", "full_name", "name"),
+    "email": ("email", "email_address"),
+    "wa_number": ("phone_number", "wa_number", "contact_number", "mobile", "mobile_number"),
+    "target_role": ("position_applied", "target_role", "position", "job_title"),
+    "linkedin_url": ("portfolio_linkedin", "linkedin_url", "linkedin", "portfolio"),
+    "cv_url": (
+        "attachments",
+        "attachment",
+        "document_links",
+        "cv_url",
+        "cv_link",
+        "drive_link",
+        "google_drive_link",
+    ),
+    "status": ("status", "application_status"),
+    "preferred_country": ("country", "preferred_country", "destination_country"),
+    "job_code": ("job_code", "job_id", "applied_job_code"),
+    "company": ("company", "employer", "client"),
+    "cnic": ("cnic", "id_card_number", "national_id"),
+    "passport": ("passport", "passport_number"),
+    "education": ("education", "degree", "qualification"),
+}
+
 JOB_HEADER_ALIASES = {
     "job_code": ("job_code", "job_id"),
     "company": ("company", "employer", "client"),
@@ -66,9 +106,19 @@ def normalize_header(value: Any) -> str:
     return re.sub(r"[^a-z0-9]+", "_", str(value or "").strip().lower()).strip("_")
 
 
+def _clean_cell_value(value: str, *, strip_placeholders: bool = False) -> str:
+    cleaned = value.strip()
+    if strip_placeholders and cleaned.lower() in PLACEHOLDER_VALUES:
+        return ""
+    return cleaned
+
+
 def _read_mapped_rows(
     values: list[list[Any]],
     aliases: dict[str, tuple[str, ...]],
+    *,
+    strip_placeholders: bool = False,
+    auto_wa_ref: bool = True,
 ) -> list[dict[str, Any]]:
     if len(values) < 2:
         return []
@@ -77,7 +127,11 @@ def _read_mapped_rows(
     rows: list[dict[str, Any]] = []
     for row_number, raw_row in enumerate(values[1:], start=2):
         source_row = {
-            header: str(raw_row[index]).strip() if index < len(raw_row) and raw_row[index] is not None else ""
+            header: _clean_cell_value(
+                str(raw_row[index]), strip_placeholders=strip_placeholders
+            )
+            if index < len(raw_row) and raw_row[index] is not None
+            else ""
             for index, header in enumerate(headers)
             if header
         }
@@ -92,7 +146,7 @@ def _read_mapped_rows(
             )
             if value is not None:
                 mapped[field] = value
-        if "ref_number" not in mapped and mapped.get("sr_no"):
+        if auto_wa_ref and "ref_number" not in mapped and mapped.get("sr_no"):
             serial = re.sub(r"\.0$", "", mapped["sr_no"])
             mapped["ref_number"] = f"WA-{serial}"
         rows.append(mapped)
@@ -113,6 +167,27 @@ def read_candidate_rows(sheet_id: str | None = None) -> list[dict[str, Any]]:
         .execute()
     )
     return _read_mapped_rows(result.get("values", []), CANDIDATE_HEADER_ALIASES)
+
+
+def read_email_application_rows(sheet_id: str | None = None) -> list[dict[str, Any]]:
+    """Read rows from the Email Automation Applications tab (Knowledge_Base is ignored)."""
+    target_sheet = sheet_id or settings.EMAIL_APPLICATIONS_SHEET_ID
+    service = get_sheets_service()
+    if not service or not target_sheet:
+        return []
+
+    result = (
+        service.spreadsheets()
+        .values()
+        .get(spreadsheetId=target_sheet, range=f"{EMAIL_APPLICATIONS_TAB}!A1:Z")
+        .execute()
+    )
+    return _read_mapped_rows(
+        result.get("values", []),
+        EMAIL_APPLICATION_HEADER_ALIASES,
+        strip_placeholders=True,
+        auto_wa_ref=False,
+    )
 
 
 def read_job_rows(sheet_id: str | None = None) -> list[dict[str, Any]]:

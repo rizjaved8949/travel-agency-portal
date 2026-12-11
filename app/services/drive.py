@@ -10,6 +10,13 @@ from app.services.gauth import get_drive_service
 logger = logging.getLogger(__name__)
 MAX_CV_DOWNLOAD_BYTES = 15 * 1024 * 1024
 FOLDER_MIME = "application/vnd.google-apps.folder"
+EXCLUDED_GOOGLE_MIMES = {
+    FOLDER_MIME,
+    "application/vnd.google-apps.spreadsheet",
+    "application/vnd.google-apps.presentation",
+    "application/vnd.google-apps.form",
+    "application/vnd.google-apps.shortcut",
+}
 
 
 def extract_folder_id(folder_url_or_id: str | None) -> str | None:
@@ -60,7 +67,7 @@ def list_folder_files(
     raise_errors: bool = False,
     exclude_zips: bool = True,
 ) -> list[dict[str, Any]]:
-    """List non-trashed files inside a candidate's Google Drive folder."""
+    """List non-trashed candidate document files inside a Google Drive folder."""
     folder_id = extract_folder_id(folder_url_or_id)
     service = get_drive_service()
     if not service or not folder_id:
@@ -83,7 +90,7 @@ def list_folder_files(
         for item in items:
             mime_type = str(item.get("mimeType") or "")
             name = str(item.get("name") or "")
-            if mime_type == FOLDER_MIME:
+            if mime_type in EXCLUDED_GOOGLE_MIMES:
                 continue
             if exclude_zips and name.lower().endswith(".zip"):
                 continue

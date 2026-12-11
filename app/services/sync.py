@@ -18,7 +18,11 @@ from app.services.drive import (
     list_folder_files,
     list_subfolders,
 )
-from app.services.sheets import read_candidate_rows, read_job_rows
+from app.services.sheets import (
+    read_candidate_rows,
+    read_email_application_rows,
+    read_job_rows,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +34,13 @@ def _get_sheet_id(db: Session) -> str:
     return settings.SHEET_ID
 
 
+def _get_email_applications_sheet_id(db: Session) -> str:
+    cfg = db.query(PortalSettings).filter(PortalSettings.id == 1).first()
+    if cfg and cfg.email_applications_sheet_id:
+        return cfg.email_applications_sheet_id
+    return settings.EMAIL_APPLICATIONS_SHEET_ID
+
+
 def _get_drive_root_folder_id(db: Session) -> str:
     cfg = db.query(PortalSettings).filter(PortalSettings.id == 1).first()
     if cfg and cfg.drive_folder_id:
@@ -37,169 +48,31 @@ def _get_drive_root_folder_id(db: Session) -> str:
     return settings.DRIVE_ROOT_FOLDER_ID
 
 
+def _get_email_drive_folder_id(db: Session) -> str:
+    cfg = db.query(PortalSettings).filter(PortalSettings.id == 1).first()
+    if cfg and cfg.email_drive_folder_id:
+        return cfg.email_drive_folder_id
+    return settings.EMAIL_DRIVE_ROOT_FOLDER_ID
+
+
 def sync_sheets_to_db(db: Session) -> SyncLog:
-    """Map WhatsApp Candidates and Jobs rows into the portal without writing to Sheets."""
-    sheet_id = _get_sheet_id(db)
+    """Import WhatsApp Candidates/Jobs and Email Automation Applications into the portal."""
+    whatsapp_sheet_id = _get_sheet_id(db)
+    email_apps_sheet_id = _get_email_applications_sheet_id(db)
     rows_affected = 0
     issues: list[str] = []
 
     try:
         if not settings.is_google_configured:
             raise RuntimeError("Google OAuth credentials are not configured.")
-        if not sheet_id:
-            raise RuntimeError("WhatsApp Google Sheet ID is not configured.")
+        if not whatsapp_sheet_id and not email_apps_sheet_id:
+            raise RuntimeError("No Google Sheet ID is configured.")
 
-        job_rows = read_job_rows(sheet_id=sheet_id)
-        candidate_rows = read_candidate_rows(sheet_id=sheet_id)
+        if whatsapp_sheet_id:
+            rows_affected += _sync_whatsapp_sheet(db, whatsapp_sheet_id, issues)
 
-        for row in job_rows:
-            job_code = _clean(row.get("job_code"))
-            company = _clean(row.get("company"))
-            position = _clean(row.get("position"))
-            if not job_code or not company or not position:
-                issues.append(
-                    f"Jobs row {row.get('sheet_row', '?')} skipped: job ID, company, "
-                    "or position is missing."
-                )
-                continue
-
-            job = db.query(Job).filter(Job.job_code == job_code).first()
-            country = _clean(row.get("country"))
-            slots = _parse_integer(row.get("slots"))
-            salary_range = _clean(row.get("salary_range"))
-            active = _parse_active(row.get("active"))
-            if job:
-                job.company = company
-                job.position = position
-                if country:
-                    job.country = country
-                if slots is not None:
-                    job.slots = slots
-                if salary_range:
-                    job.salary_range = salary_range
-                if active is not None:
-                    job.active = active
-            else:
-                job = Job(
-                    job_code=job_code,
-                    company=company,
-                    position=position,
-                    country=country or "United Arab Emirates",
-                    slots=slots if slots is not None else 1,
-                    salary_range=salary_range or None,
-                    active=True if active is None else active,
-                )
-                db.add(job)
-            db.flush()
-            rows_affected += 1
-
-        for row in candidate_rows:
-            row_number = _parse_integer(row.get("sheet_row"))
-            drive_files, explicit_cv_ids, folder_url = _resolve_drive_files(row, issues)
-            cv_file = _select_cv_file(drive_files, explicit_cv_ids)
-            cv_fields = _extract_fields_from_cv(cv_file, row_number, issues)
-
-            cv_file_id = cv_file.get("id") if cv_file else None
-            ref_number = _candidate_reference(row, cv_file_id)
-            if not ref_number:
-                issues.append(
-                    f"Candidates row {row_number or '?'} skipped: no stable reference "
-                    "or identifying value was available."
-                )
-                continue
-
-            sheet_name = _clean(row.get("full_name"))
-            cv_name = _clean(cv_fields.get("full_name"))
-            candidate_name = sheet_name or cv_name or f"Candidate {ref_number}"
-            candidate = _find_candidate(
-                db,
-                ref_number=ref_number,
-                email=_clean(row.get("email")) or _clean(cv_fields.get("email")),
-                phone=_clean(row.get("wa_number")) or _clean(cv_fields.get("wa_number")),
-                cnic=_clean(row.get("cnic")) or _clean(cv_fields.get("cnic")),
-                drive_file_ids=[item["id"] for item in drive_files],
-            )
-            is_new = candidate is None
-            if is_new:
-                candidate = Candidate(
-                    ref_number=ref_number,
-                    full_name=candidate_name,
-                    source="WhatsApp Google Sheets",
-                    skills=json.dumps([]),
-                )
-                db.add(candidate)
-                db.flush()
-            elif sheet_name:
-                candidate.full_name = sheet_name
-            elif cv_name and _is_placeholder_name(candidate.full_name, candidate.ref_number):
-                candidate.full_name = cv_name
-
-            field_map = {
-                "fathers_name": "fathers_name",
-                "cnic": "cnic",
-                "passport": "passport",
-                "gulf_experience": "gulf_experience",
-                "pakistan_experience": "pakistan_experience",
-                "education": "education",
-                "email": "email",
-                "wa_number": "wa_number",
-                "target_role": "target_role",
-                "preferred_country": "preferred_country",
-                "zip_url": "zip_url",
-            }
-            for source_field, target_field in field_map.items():
-                value = _clean(row.get(source_field))
-                if value:
-                    setattr(candidate, target_field, value)
-
-            dob_value = _clean(row.get("dob"))
-            parsed_dob = _parse_sheet_date(dob_value) if dob_value else None
-            if parsed_dob:
-                candidate.dob = parsed_dob
-            elif dob_value:
-                issues.append(
-                    f"Candidates row {row_number or '?'}: sheet date of birth could "
-                    "not be parsed; CV data or an existing value was retained."
-                )
-
-            raw_status = _clean(row.get("status"))
-            status = _map_candidate_status(raw_status)
-            if status:
-                if is_new or candidate.status in {"new", "docs_pending"} or status not in {"new", "docs_pending"}:
-                    candidate.status = status
-            elif raw_status:
-                issues.append(
-                    f"Candidates row {row_number or '?'}: unrecognized status was "
-                    "ignored."
-                )
-
-            if row_number is not None:
-                candidate.sheet_row = row_number
-            if folder_url:
-                candidate.drive_folder_url = folder_url
-
-            matched_job = _match_job_for_row(db, row)
-            if matched_job:
-                candidate.applied_job_id = matched_job.id
-                if not candidate.preferred_country and matched_job.country:
-                    candidate.preferred_country = matched_job.country
-
-            _fill_missing_candidate_fields(candidate, cv_fields)
-            if candidate.passport and not candidate.passport_status:
-                candidate.passport_status = "Ready"
-            if not sheet_name and not cv_name and not candidate.notes:
-                candidate.notes = "Name was not available in the sheet or extractable from the CV; review required."
-
-            db.flush()
-            rows_affected += 1
-            _save_drive_documents(
-                db,
-                candidate,
-                drive_files,
-                cv_file_id,
-                row_number,
-                issues,
-            )
+        if email_apps_sheet_id:
+            rows_affected += _sync_email_applications_sheet(db, email_apps_sheet_id, issues)
 
         db.commit()
     except Exception as exc:
@@ -218,6 +91,317 @@ def sync_sheets_to_db(db: Session) -> SyncLog:
     db.commit()
     db.refresh(log_entry)
     return log_entry
+
+
+def _sync_whatsapp_sheet(db: Session, sheet_id: str, issues: list[str]) -> int:
+    rows_affected = 0
+    job_rows = read_job_rows(sheet_id=sheet_id)
+    candidate_rows = read_candidate_rows(sheet_id=sheet_id)
+
+    for row in job_rows:
+        job_code = _clean(row.get("job_code"))
+        company = _clean(row.get("company"))
+        position = _clean(row.get("position"))
+        if not job_code or not company or not position:
+            issues.append(
+                f"Jobs row {row.get('sheet_row', '?')} skipped: job ID, company, "
+                "or position is missing."
+            )
+            continue
+
+        job = db.query(Job).filter(Job.job_code == job_code).first()
+        country = _clean(row.get("country"))
+        slots = _parse_integer(row.get("slots"))
+        salary_range = _clean(row.get("salary_range"))
+        active = _parse_active(row.get("active"))
+        if job:
+            job.company = company
+            job.position = position
+            if country:
+                job.country = country
+            if slots is not None:
+                job.slots = slots
+            if salary_range:
+                job.salary_range = salary_range
+            if active is not None:
+                job.active = active
+        else:
+            job = Job(
+                job_code=job_code,
+                company=company,
+                position=position,
+                country=country or "United Arab Emirates",
+                slots=slots if slots is not None else 1,
+                salary_range=salary_range or None,
+                active=True if active is None else active,
+            )
+            db.add(job)
+        db.flush()
+        rows_affected += 1
+
+    for row in candidate_rows:
+        row_number = _parse_integer(row.get("sheet_row"))
+        drive_files, explicit_cv_ids, folder_url = _resolve_drive_files(
+            row, issues, label_prefix="Candidates"
+        )
+        cv_file = _select_cv_file(drive_files, explicit_cv_ids)
+        cv_fields = _extract_fields_from_cv(
+            cv_file, row_number, issues, label_prefix="Candidates"
+        )
+
+        cv_file_id = cv_file.get("id") if cv_file else None
+        ref_number = _candidate_reference(row, cv_file_id, prefix="WA")
+        if not ref_number:
+            issues.append(
+                f"Candidates row {row_number or '?'} skipped: no stable reference "
+                "or identifying value was available."
+            )
+            continue
+
+        sheet_name = _clean(row.get("full_name"))
+        cv_name = _clean(cv_fields.get("full_name"))
+        candidate_name = sheet_name or cv_name or f"Candidate {ref_number}"
+        candidate = _find_candidate(
+            db,
+            ref_number=ref_number,
+            email=_clean(row.get("email")) or _clean(cv_fields.get("email")),
+            phone=_clean(row.get("wa_number")) or _clean(cv_fields.get("wa_number")),
+            cnic=_clean(row.get("cnic")) or _clean(cv_fields.get("cnic")),
+            drive_file_ids=[item["id"] for item in drive_files],
+        )
+        is_new = candidate is None
+        if is_new:
+            candidate = Candidate(
+                ref_number=ref_number,
+                full_name=candidate_name,
+                source="WhatsApp Google Sheets",
+                skills=json.dumps([]),
+            )
+            db.add(candidate)
+            db.flush()
+        elif sheet_name:
+            candidate.full_name = sheet_name
+        elif cv_name and _is_placeholder_name(candidate.full_name, candidate.ref_number):
+            candidate.full_name = cv_name
+
+        field_map = {
+            "fathers_name": "fathers_name",
+            "cnic": "cnic",
+            "passport": "passport",
+            "gulf_experience": "gulf_experience",
+            "pakistan_experience": "pakistan_experience",
+            "education": "education",
+            "email": "email",
+            "wa_number": "wa_number",
+            "target_role": "target_role",
+            "preferred_country": "preferred_country",
+            "zip_url": "zip_url",
+        }
+        for source_field, target_field in field_map.items():
+            value = _clean(row.get(source_field))
+            if value:
+                setattr(candidate, target_field, value)
+
+        dob_value = _clean(row.get("dob"))
+        parsed_dob = _parse_sheet_date(dob_value) if dob_value else None
+        if parsed_dob:
+            candidate.dob = parsed_dob
+        elif dob_value:
+            issues.append(
+                f"Candidates row {row_number or '?'}: sheet date of birth could "
+                "not be parsed; CV data or an existing value was retained."
+            )
+
+        raw_status = _clean(row.get("status"))
+        status = _map_candidate_status(raw_status)
+        if status:
+            if is_new or candidate.status in {"new", "docs_pending"} or status not in {"new", "docs_pending"}:
+                candidate.status = status
+        elif raw_status:
+            issues.append(
+                f"Candidates row {row_number or '?'}: unrecognized status was "
+                "ignored."
+            )
+
+        if row_number is not None:
+            candidate.sheet_row = row_number
+        if folder_url:
+            candidate.drive_folder_url = folder_url
+
+        matched_job = _match_job_for_row(db, row)
+        if matched_job:
+            candidate.applied_job_id = matched_job.id
+            if not candidate.preferred_country and matched_job.country:
+                candidate.preferred_country = matched_job.country
+
+        _fill_missing_candidate_fields(candidate, cv_fields)
+        if candidate.passport and not candidate.passport_status:
+            candidate.passport_status = "Ready"
+        if not sheet_name and not cv_name and not candidate.notes:
+            candidate.notes = "Name was not available in the sheet or extractable from the CV; review required."
+
+        db.flush()
+        rows_affected += 1
+        _save_drive_documents(
+            db,
+            candidate,
+            drive_files,
+            cv_file_id,
+            row_number,
+            issues,
+            label_prefix="Candidates",
+        )
+
+    return rows_affected
+
+
+def _is_sample_email_row(row: dict) -> bool:
+    name = _clean(row.get("full_name")).lower()
+    email = _clean(row.get("email")).lower()
+    if "sample" in name or "delete row" in name:
+        return True
+    if email.endswith("@example.com"):
+        return True
+    return False
+
+
+def _clean_email_subject_role(raw_role: str) -> str:
+    cleaned = re.sub(r"^(?:re|fwd|fw)\s*:\s*", "", raw_role.strip(), flags=re.I).strip()
+    return cleaned
+
+
+def _infer_country_from_text(text: str) -> str | None:
+    lower = (text or "").lower()
+    country_hints = (
+        (("saudi", "saudia", "ksa", "riyadh", "jeddah", "dammam"), "Saudi Arabia"),
+        (("uae", "united arab emirates", "dubai", "abu dhabi", "sharjah"), "United Arab Emirates"),
+        (("qatar", "doha"), "Qatar"),
+        (("oman", "muscat"), "Oman"),
+        (("bahrain", "manama"), "Bahrain"),
+        (("kuwait",), "Kuwait"),
+    )
+    for keywords, country_name in country_hints:
+        if any(kw in lower for kw in keywords):
+            return country_name
+    return None
+
+
+def _extract_first_valid_url(raw: str) -> str | None:
+    for line in re.split(r"[\s,;]+", raw or ""):
+        token = line.strip()
+        if token.startswith(("http://", "https://")):
+            return token
+    return None
+
+
+def _sync_email_applications_sheet(db: Session, sheet_id: str, issues: list[str]) -> int:
+    rows_affected = 0
+    app_rows = read_email_application_rows(sheet_id=sheet_id)
+
+    for row in app_rows:
+        if _is_sample_email_row(row):
+            continue
+
+        row_number = _parse_integer(row.get("sheet_row"))
+        drive_files, explicit_cv_ids, folder_url = _resolve_drive_files(
+            row, issues, label_prefix="Email Applications"
+        )
+        cv_file = _select_cv_file(drive_files, explicit_cv_ids)
+        cv_fields = _extract_fields_from_cv(
+            cv_file, row_number, issues, label_prefix="Email Applications"
+        )
+
+        cv_file_id = cv_file.get("id") if cv_file else None
+        ref_number = _candidate_reference(row, cv_file_id, prefix="EM")
+        if not ref_number:
+            issues.append(
+                f"Email Applications row {row_number or '?'} skipped: no Candidate_ID "
+                "or identifying value was available."
+            )
+            continue
+
+        sheet_name = _clean(row.get("full_name"))
+        cv_name = _clean(cv_fields.get("full_name"))
+        candidate_name = sheet_name or cv_name or f"Candidate {ref_number}"
+        candidate = _find_candidate(
+            db,
+            ref_number=ref_number,
+            email=_clean(row.get("email")) or _clean(cv_fields.get("email")),
+            phone=_clean(row.get("wa_number")) or _clean(cv_fields.get("wa_number")),
+            cnic=_clean(row.get("cnic")) or _clean(cv_fields.get("cnic")),
+            drive_file_ids=[item["id"] for item in drive_files],
+        )
+        is_new = candidate is None
+        if is_new:
+            candidate = Candidate(
+                ref_number=ref_number,
+                full_name=candidate_name,
+                source="Email Automation",
+                skills=json.dumps([]),
+            )
+            db.add(candidate)
+            db.flush()
+        elif sheet_name:
+            candidate.full_name = sheet_name
+        elif cv_name and _is_placeholder_name(candidate.full_name, candidate.ref_number):
+            candidate.full_name = cv_name
+
+        for source_field, target_field in (
+            ("email", "email"),
+            ("wa_number", "wa_number"),
+            ("cnic", "cnic"),
+            ("passport", "passport"),
+            ("education", "education"),
+            ("preferred_country", "preferred_country"),
+        ):
+            value = _clean(row.get(source_field))
+            if value:
+                setattr(candidate, target_field, value)
+
+        raw_role = _clean_email_subject_role(_clean(row.get("target_role")))
+        if raw_role:
+            candidate.target_role = raw_role
+            if not candidate.preferred_country:
+                inferred_country = _infer_country_from_text(raw_role)
+                if inferred_country:
+                    candidate.preferred_country = inferred_country
+
+        linkedin_url = _extract_first_valid_url(_clean(row.get("linkedin_url")))
+        if linkedin_url:
+            candidate.linkedin_url = linkedin_url
+
+        raw_status = _clean(row.get("status"))
+        status = _map_candidate_status(raw_status)
+        if status:
+            if is_new or candidate.status in {"new", "docs_pending"} or status not in {"new", "docs_pending"}:
+                candidate.status = status
+
+        if folder_url:
+            candidate.drive_folder_url = folder_url
+
+        matched_job = _match_job_for_row(db, {**row, "target_role": raw_role})
+        if matched_job:
+            candidate.applied_job_id = matched_job.id
+            if not candidate.preferred_country and matched_job.country:
+                candidate.preferred_country = matched_job.country
+
+        _fill_missing_candidate_fields(candidate, cv_fields)
+        if candidate.passport and not candidate.passport_status:
+            candidate.passport_status = "Ready"
+
+        db.flush()
+        rows_affected += 1
+        _save_drive_documents(
+            db,
+            candidate,
+            drive_files,
+            cv_file_id,
+            row_number,
+            issues,
+            label_prefix="Email Applications",
+        )
+
+    return rows_affected
 
 
 def _match_job_for_row(db: Session, row: dict) -> Job | None:
@@ -310,27 +494,34 @@ def _map_candidate_status(value: str | None) -> str | None:
     }.get(normalized)
 
 
-def _candidate_reference(row: dict, cv_file_id: str | None) -> str | None:
+def _candidate_reference(
+    row: dict,
+    cv_file_id: str | None,
+    *,
+    prefix: str = "WA",
+) -> str | None:
     existing_ref = _clean(row.get("ref_number"))
     if existing_ref:
         return existing_ref
     serial = re.sub(r"\.0$", "", _clean(row.get("sr_no")))
     if serial:
-        return f"WA-{serial}"
+        return f"{prefix}-{serial}"
     if cv_file_id:
         digest = hashlib.sha256(cv_file_id.encode("utf-8")).hexdigest()[:14].upper()
         return f"CV-{digest}"
     identity = _clean(row.get("email") or row.get("wa_number") or row.get("cnic"))
     if identity:
         digest = hashlib.sha256(identity.casefold().encode("utf-8")).hexdigest()[:14].upper()
-        return f"WA-{digest}"
+        return f"{prefix}-{digest}"
     row_number = _parse_integer(row.get("sheet_row"))
-    return f"WA-ROW-{row_number}" if row_number else None
+    return f"{prefix}-ROW-{row_number}" if row_number else None
 
 
 def _resolve_drive_files(
     row: dict,
     issues: list[str],
+    *,
+    label_prefix: str = "Candidates",
 ) -> tuple[list[dict], set[str], str | None]:
     files: dict[str, dict] = {}
     explicit_cv_ids: set[str] = set()
@@ -349,13 +540,13 @@ def _resolve_drive_files(
             listed = list_folder_files(link, raise_errors=True, exclude_zips=True)
         except Exception as exc:
             issues.append(
-                f"Candidates row {row_number}: Drive folder could not be listed "
+                f"{label_prefix} row {row_number}: Drive folder could not be listed "
                 f"({type(exc).__name__}); check sharing permissions."
             )
             return
         if not listed:
             issues.append(
-                f"Candidates row {row_number}: Drive folder returned no files."
+                f"{label_prefix} row {row_number}: Drive folder returned no files."
             )
         for item in listed:
             file_id = item.get("id")
@@ -365,7 +556,7 @@ def _resolve_drive_files(
     def add_direct_file(link: str, is_cv: bool) -> None:
         file_id = extract_drive_file_id(link)
         if not file_id:
-            issues.append(f"Candidates row {row_number}: an invalid Drive file link was skipped.")
+            issues.append(f"{label_prefix} row {row_number}: an invalid Drive file link was skipped.")
             return
         metadata = get_drive_file_metadata(file_id)
         files[file_id] = metadata or {
@@ -376,7 +567,7 @@ def _resolve_drive_files(
             explicit_cv_ids.add(file_id)
         if not metadata:
             issues.append(
-                f"Candidates row {row_number}: Drive file link was saved, but its "
+                f"{label_prefix} row {row_number}: Drive file link was saved, but its "
                 "metadata could not be read; check file sharing."
             )
 
@@ -391,7 +582,7 @@ def _resolve_drive_files(
         link_value = _clean(row.get(field))
         if not link_value:
             continue
-        for link in re.split(r"[\n;|]+", link_value):
+        for link in re.split(r"[\n;|]+|,\s*(?=https?://)", link_value):
             link = link.strip()
             if not link:
                 continue
@@ -439,6 +630,8 @@ def _extract_fields_from_cv(
     cv_file: dict | None,
     row_number: object,
     issues: list[str],
+    *,
+    label_prefix: str = "Candidates",
 ) -> dict:
     if not cv_file:
         return {}
@@ -448,7 +641,7 @@ def _extract_fields_from_cv(
     content = download_file_from_drive(file_id)
     if not content:
         issues.append(
-            f"Candidates row {row_number or '?'}: CV link is attached, but its content "
+            f"{label_prefix} row {row_number or '?'}: CV link is attached, but its content "
             "could not be downloaded; check Drive permissions."
         )
         return {}
@@ -460,20 +653,20 @@ def _extract_fields_from_cv(
         )
         if not text:
             issues.append(
-                f"Candidates row {row_number or '?'}: CV is linked but has no extractable "
+                f"{label_prefix} row {row_number or '?'}: CV is linked but has no extractable "
                 "text; scanned/image-only files need manual review."
             )
             return {}
         fields = extract_candidate_fields(text)
     except Exception as exc:
         issues.append(
-            f"Candidates row {row_number or '?'}: CV text extraction failed "
+            f"{label_prefix} row {row_number or '?'}: CV text extraction failed "
             f"({type(exc).__name__}); the Drive link remains attached."
         )
         return {}
     if not fields:
         issues.append(
-            f"Candidates row {row_number or '?'}: CV text was read, but no supported "
+            f"{label_prefix} row {row_number or '?'}: CV text was read, but no supported "
             "profile fields were confidently identified."
         )
     return fields
@@ -559,6 +752,8 @@ def _save_drive_documents(
     cv_file_id: str | None,
     row_number: object,
     issues: list[str],
+    *,
+    label_prefix: str = "Candidates",
 ) -> None:
     for item in files:
         file_id = item.get("id")
@@ -568,7 +763,7 @@ def _save_drive_documents(
         if existing:
             if existing.candidate_id != candidate.id:
                 issues.append(
-                    f"Candidates row {row_number or '?'}: a Drive file is already linked "
+                    f"{label_prefix} row {row_number or '?'}: a Drive file is already linked "
                     "to a different candidate; it was not reassigned."
                 )
             continue
@@ -588,14 +783,14 @@ def _link_unassigned_root_folders(
     root_folder_id: str,
     issues: list[str],
 ) -> None:
-    """Match {sr_no:04d}_{name}_{cnic} folders in root Drive to candidates missing drive_folder_url."""
+    """Match {sr_no:04d}_{name}_{cnic} folders in WhatsApp root Drive to unlinked candidates."""
     if not root_folder_id:
         return
     try:
         subfolders = list_subfolders(root_folder_id, raise_errors=True)
     except Exception as exc:
         issues.append(
-            f"Root Drive folder could not be listed ({type(exc).__name__}); check sharing permissions."
+            f"WhatsApp root Drive folder could not be listed ({type(exc).__name__}); check sharing permissions."
         )
         return
 
@@ -632,8 +827,84 @@ def _link_unassigned_root_folders(
             candidate.drive_folder_url = matched_url
 
 
+def _norm_name_key(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (name or "").lower()).strip()
+
+
+def _sync_email_drive_folder(
+    db: Session,
+    email_drive_folder_id: str,
+    issues: list[str],
+) -> int:
+    """Scan flat files in Candidate_CVs (<Candidate Name>_Doc1_<filename>) and link to Email candidates."""
+    if not email_drive_folder_id:
+        return 0
+    try:
+        files = list_folder_files(
+            email_drive_folder_id,
+            raise_errors=True,
+            exclude_zips=True,
+        )
+    except Exception as exc:
+        issues.append(
+            f"Email Automation Drive folder could not be listed ({type(exc).__name__}); check sharing permissions."
+        )
+        return 0
+
+    candidates = db.query(Candidate).all()
+    by_norm_name: dict[str, Candidate] = {}
+    for cand in candidates:
+        key = _norm_name_key(cand.full_name)
+        if key and (key not in by_norm_name or cand.source == "Email Automation"):
+            by_norm_name[key] = cand
+
+    rows_affected = 0
+    for f in files:
+        file_id = f.get("id")
+        file_name = _clean(f.get("name"))
+        if not file_id or not file_name:
+            continue
+        if db.query(Document).filter(Document.drive_file_id == file_id).first():
+            continue
+
+        matched_candidate: Candidate | None = None
+        prefix = re.split(r"_doc\d*_", file_name, maxsplit=1, flags=re.I)[0]
+        norm_prefix = _norm_name_key(prefix)
+        if norm_prefix and norm_prefix in by_norm_name:
+            matched_candidate = by_norm_name[norm_prefix]
+        else:
+            norm_full_file = _norm_name_key(file_name)
+            for key, cand in by_norm_name.items():
+                if len(key) >= 4 and key in norm_full_file:
+                    matched_candidate = cand
+                    break
+
+        if not matched_candidate:
+            continue
+
+        inferred = infer_doc_type(file_name)
+        doc_type = "cv" if inferred == "cv" or re.search(r"_doc1_", file_name, re.I) else inferred
+        db.add(
+            Document(
+                candidate_id=matched_candidate.id,
+                file_name=file_name,
+                drive_file_id=file_id,
+                doc_type=doc_type,
+            )
+        )
+        rows_affected += 1
+
+        if doc_type == "cv":
+            cv_fields = _extract_fields_from_cv(
+                f, matched_candidate.sheet_row, issues, label_prefix="Email Drive"
+            )
+            _fill_missing_candidate_fields(matched_candidate, cv_fields)
+
+    return rows_affected
+
+
 def sync_drive_to_db(db: Session) -> SyncLog:
-    """Scan each candidate's Drive folder and register new documents."""
+    """Scan WhatsApp candidate folders and Email Automation Drive folder for new documents."""
     rows_affected = 0
     issues: list[str] = []
 
@@ -642,6 +913,8 @@ def sync_drive_to_db(db: Session) -> SyncLog:
             raise RuntimeError("Google OAuth credentials are not configured.")
 
         root_folder_id = _get_drive_root_folder_id(db)
+        email_drive_folder_id = _get_email_drive_folder_id(db)
+
         _link_unassigned_root_folders(db, root_folder_id, issues)
         db.flush()
 
@@ -651,6 +924,8 @@ def sync_drive_to_db(db: Session) -> SyncLog:
             .all()
         )
         for candidate in candidates:
+            if email_drive_folder_id and extract_folder_id(candidate.drive_folder_url) == extract_folder_id(email_drive_folder_id):
+                continue
             try:
                 files = list_folder_files(
                     candidate.drive_folder_url,
@@ -686,6 +961,10 @@ def sync_drive_to_db(db: Session) -> SyncLog:
                 )
                 db.add(doc)
                 rows_affected += 1
+
+        if email_drive_folder_id:
+            rows_affected += _sync_email_drive_folder(db, email_drive_folder_id, issues)
+
         db.commit()
     except Exception as exc:
         db.rollback()
